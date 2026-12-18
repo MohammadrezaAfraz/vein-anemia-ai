@@ -1,6 +1,7 @@
 .venv/
 venv/
 data/raw_vein/
+data/processed_vein/
 data/anemia/
 data/sample_vein/*
 !data/sample_vein/.gitkeep

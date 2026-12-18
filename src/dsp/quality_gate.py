@@ -1,3 +1,4 @@
+from collections import Counter
 from pathlib import Path
 import argparse
 import csv
@@ -30,7 +31,7 @@ IMMERKAER_KERNEL = np.array(
     dtype=np.float32,
 )
 
-# Initial thresholds (to be calibrated using --scan percentiles on raw NIR datasets)
+# Visually verified against quality_audit.jpg (bottom-6 are all overexposed dataset_1 hands)
 THRESHOLDS = {
     "fg_min": 0.12,
     "brightness_low": 55.0,
@@ -51,31 +52,26 @@ def _erode_mask(mask: np.ndarray, ksize: int) -> np.ndarray:
 
 
 def _estimate_noise_sigma(gray: np.ndarray, roi_bool: np.ndarray) -> float:
-    """Fast robust Gaussian noise std estimate via Immerkaer kernel + MAD."""
     resp = cv2.filter2D(gray.astype(np.float32), cv2.CV_32F, IMMERKAER_KERNEL)
     vals = np.abs(resp[roi_bool])
     if vals.size == 0:
         return 0.0
-    # sum(M^2) = 36 -> std = 6 * sigma; MAD -> std via 1.4826 for Gaussian noise
     return float((1.4826 * np.median(vals)) / 6.0)
 
 
 def _estimate_impulse_ratio(gray: np.ndarray, roi_bool: np.ndarray) -> float:
-    """Estimate fraction of salt-and-pepper / dead-hot outlier pixels."""
     med = cv2.medianBlur(gray, 3)
     diff = np.abs(gray.astype(np.int16) - med.astype(np.int16))
     return float(np.mean(diff[roi_bool] > 80)) if np.any(roi_bool) else 0.0
 
 
 def _estimate_sharpness(gray: np.ndarray, roi_bool: np.ndarray) -> float:
-    """Noise-tolerant sharpness via Laplacian variance after mild smoothing."""
     cleaned = cv2.GaussianBlur(cv2.medianBlur(gray, 3), (5, 5), 1.0)
     lap = cv2.Laplacian(cleaned, cv2.CV_32F, ksize=3)
     return float(np.var(lap[roi_bool])) if np.any(roi_bool) else 0.0
 
 
 def _estimate_unevenness(gray: np.ndarray, hand_bool: np.ndarray) -> float:
-    """Relative spread of smooth illumination field inside the hand mask."""
     if not np.any(hand_bool):
         return 0.0
     img_f = gray.astype(np.float32)
@@ -247,6 +243,7 @@ def run_dataset_scan() -> None:
     if not items:
         raise SystemExit("No raw NIR images found in Hand_Dataset or dataset_2.")
 
+    raw_root = Path("data/raw_vein")
     print(f"\n=== Batch Quality Audit ({len(items)} raw NIR images; Veins_Dataset excluded) ===")
     rows: list[dict[str, object]] = []
     bad = 0
@@ -259,10 +256,12 @@ def run_dataset_scan() -> None:
             print(f"[WARN] Skipped {p}: {exc}")
             continue
         q = evaluate_quality(gray)
+        rel_str = p.relative_to(raw_root).as_posix()
         rows.append(
             {
                 "dataset": ds_name,
                 "path": p.as_posix(),
+                "rel_path": rel_str,
                 "status": q["status"],
                 "score": q["score"],
                 "reasons": ";".join(q["reasons"]),
@@ -293,23 +292,25 @@ def run_dataset_scan() -> None:
             continue
         statuses = {s: sum(1 for r in sub if r["status"] == s) for s in ("PASS", "WARN", "REJECT")}
         avg_ms = float(np.mean([float(r["latency_ms"]) for r in sub]))
+        reason_counts = Counter(
+            tag for r in sub for tag in str(r["reasons"]).split(";") if tag and tag != "ok"
+        )
         print(f"\n[{ds_name}] count={len(sub)} | {statuses} | avg={avg_ms:.2f} ms/img")
+        print(f"  Flagged tags: {dict(reason_counts.most_common())}")
         for key in ("score", "brightness", "contrast", "unevenness", "noise_sigma", "sharpness", "impulse_ratio"):
             vals = np.array([float(r[key]) for r in sub], dtype=np.float64)
             p5, p50, p95 = np.percentile(vals, [5, 50, 95])
             print(f"  {key:14s}: p5={p5:7.3f} | p50={p50:7.3f} | p95={p95:7.3f}")
 
-    # Plot 6 lowest-scoring real images for visual threshold calibration
     worst = sorted(rows, key=lambda r: float(r["score"]))[:6]
     if worst:
-        fig, axes = plt.subplots(2, 3, figsize=(11, 6.5))
+        fig, axes = plt.subplots(2, 3, figsize=(11.5, 6.8))
         for ax, r in zip(axes.flat, worst):
             im = load_standard_gray(Path(str(r["path"])), size=(256, 256))
             ax.imshow(im, cmap="gray", vmin=0, vmax=255)
-            short = Path(str(r["path"])).name
             ax.set_title(
-                f"{r['dataset']} / {short}\n{r['status']} ({r['score']}) | {r['reasons']}",
-                fontsize=7.5,
+                f"{r['rel_path']}\n{r['status']} ({r['score']}) | {r['reasons']}",
+                fontsize=7.0,
             )
             ax.axis("off")
         for ax in axes.flat[len(worst):]:
