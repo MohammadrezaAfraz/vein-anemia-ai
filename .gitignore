@@ -1,0 +1,11 @@
+.venv/
+venv/
+data/raw_vein/
+data/anemia/
+results/
+__pycache__/
+*.pyc
+*.zip
+*.rar
+.env
+.DS_Store
