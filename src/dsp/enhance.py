@@ -4,7 +4,7 @@ import time
 import cv2
 import numpy as np
 import matplotlib.pyplot as plt
-from scipy.ndimage import binary_fill_holes
+from scipy.ndimage import binary_fill_holes, distance_transform_edt
 from skimage.filters import frangi
 
 try:
@@ -33,13 +33,21 @@ except ImportError:
     )
 
 
+def _erode_mask(mask: np.ndarray, ksize: int) -> np.ndarray:
+    """Erode binary uint8 mask safely; fall back if foreground becomes too small."""
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+    eroded = cv2.erode(mask, k, iterations=1)
+    if float(np.mean(eroded > 0)) < 0.05:
+        return mask
+    return eroded
+
+
 def estimate_hand_mask(gray: np.ndarray) -> tuple[np.ndarray, bool]:
     """Detect hand foreground mask when a dark background exists.
 
     Returns (mask_uint8_0_255, has_dark_background).
     """
     border_px = np.concatenate([gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]])
-    # If most border pixels are bright, treat image as a tightly cropped ROI.
     if float(np.percentile(border_px, 40)) > 35.0:
         return np.full(gray.shape, 255, dtype=np.uint8), False
 
@@ -103,36 +111,38 @@ def flat_field_normalize(
     return out
 
 
-def _fill_outside_mask(gray: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    m = mask > 0
+def _fill_outside_mask(gray: np.ndarray, seed_mask: np.ndarray) -> np.ndarray:
+    """Extend nearest interior skin pixel outward to prevent border step/trench artifacts."""
+    m = seed_mask > 0
     if np.all(m) or not np.any(m):
         return gray.copy()
-    filled = gray.copy()
-    filled[~m] = int(np.median(gray[m]))
-    return filled
+    _, indices = distance_transform_edt(~m, return_indices=True)
+    return gray[indices[0], indices[1]].copy()
 
 
 def apply_clahe_masked(
     gray: np.ndarray,
     mask: np.ndarray,
-    clip_limit: float = 2.5,
+    fill_mask: np.ndarray | None = None,
+    clip_limit: float = 2.0,
     tile_grid: tuple[int, int] = (8, 8),
 ) -> np.ndarray:
     """Apply CLAHE inside the hand mask without dark-border histogram distortion."""
-    filled = _fill_outside_mask(gray, mask)
+    seed = fill_mask if fill_mask is not None else mask
+    filled = _fill_outside_mask(gray, seed)
     clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=tile_grid)
     out = clahe.apply(filled)
     out[mask == 0] = 0
     return out
 
 
-def _normalize_response_u8(resp: np.ndarray, roi_mask: np.ndarray) -> np.ndarray:
+def _normalize_response_u8(resp: np.ndarray, roi_mask: np.ndarray, pct: float = 99.0) -> np.ndarray:
     m = roi_mask > 0
     out = np.zeros(resp.shape, dtype=np.uint8)
     if not np.any(m):
         return out
     vals = np.maximum(resp[m], 0.0)
-    scale = float(np.percentile(vals, 99.5))
+    scale = float(np.percentile(vals, pct))
     if scale > 1e-8:
         out[m] = np.clip((vals / scale) * 255.0, 0, 255).astype(np.uint8)
     return out
@@ -141,21 +151,25 @@ def _normalize_response_u8(resp: np.ndarray, roi_mask: np.ndarray) -> np.ndarray
 def apply_frangi_masked(
     gray: np.ndarray,
     roi_mask: np.ndarray,
-    sigmas: range = range(1, 5),
+    fill_mask: np.ndarray | None = None,
+    sigmas: tuple[float, ...] = (1.0, 2.0, 3.0, 4.0),
 ) -> np.ndarray:
-    """Highlight dark tubular vein structures using the multiscale Frangi filter."""
-    filled = _fill_outside_mask(gray, roi_mask).astype(np.float32) / 255.0
+    """Highlight dark tubular vein structures using multiscale Frangi without contour bias."""
+    seed = fill_mask if fill_mask is not None else roi_mask
+    filled = _fill_outside_mask(gray, seed).astype(np.float32) / 255.0
     resp = frangi(filled, sigmas=sigmas, black_ridges=True, mode="reflect")
-    return _normalize_response_u8(resp, roi_mask)
+    return _normalize_response_u8(resp, roi_mask, pct=99.0)
 
 
 def apply_gabor_masked(
     gray: np.ndarray,
     roi_mask: np.ndarray,
+    fill_mask: np.ndarray | None = None,
     n_angles: int = 8,
 ) -> np.ndarray:
     """Highlight dark veins using a zero-mean oriented Gabor filter bank."""
-    filled = 255.0 - _fill_outside_mask(gray, roi_mask).astype(np.float32)
+    seed = fill_mask if fill_mask is not None else roi_mask
+    filled = 255.0 - _fill_outside_mask(gray, seed).astype(np.float32)
     max_resp = np.zeros_like(filled, dtype=np.float32)
     for i in range(n_angles):
         theta = i * np.pi / n_angles
@@ -165,7 +179,7 @@ def apply_gabor_masked(
         kernel -= float(np.mean(kernel))
         resp = cv2.filter2D(filled, cv2.CV_32F, kernel)
         max_resp = np.maximum(max_resp, resp)
-    return _normalize_response_u8(max_resp, roi_mask)
+    return _normalize_response_u8(max_resp, roi_mask, pct=99.0)
 
 
 def enhance_for_ai(
@@ -173,11 +187,12 @@ def enhance_for_ai(
     size: tuple[int, int] = (256, 256),
     denoise_method: str = "median_bilateral",
     include_gabor: bool = False,
+    vessel_channel: str = "frangi",
 ) -> dict[str, object]:
     """DSP-AI interface contract.
 
     Input:  grayscale uint8 ndarray (resized to 256x256 if needed).
-    Output: dict containing 3-channel tensor [flat_field, clahe, frangi],
+    Output: dict containing 3-channel tensor [flat_field, clahe, vessel_map],
             individual stage outputs, masks, and CPU latency in ms.
     """
     if gray.ndim == 3:
@@ -189,18 +204,25 @@ def enhance_for_ai(
     t0 = time.perf_counter()
     hand_mask, has_bg = estimate_hand_mask(gray)
     if has_bg:
-        erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-        roi_mask = cv2.erode(hand_mask, erode_k, iterations=1)
-        if np.mean(roi_mask > 0) < 0.05:
-            roi_mask = hand_mask
+        fill_mask = _erode_mask(hand_mask, 5)
+        roi_mask = _erode_mask(hand_mask, 11)
     else:
+        fill_mask = hand_mask
         roi_mask = hand_mask
 
     denoised = denoise_image(gray, method=denoise_method)
     flat = flat_field_normalize(denoised, hand_mask, sigma=20.0, target_median=135.0)
-    clahe = apply_clahe_masked(flat, hand_mask, clip_limit=2.5, tile_grid=(8, 8))
-    frangi_u8 = apply_frangi_masked(clahe, roi_mask, sigmas=range(1, 5))
-    tensor_3ch = np.stack([flat, clahe, frangi_u8], axis=-1)
+    clahe = apply_clahe_masked(flat, hand_mask, fill_mask=fill_mask, clip_limit=2.0, tile_grid=(8, 8))
+    frangi_u8 = apply_frangi_masked(clahe, roi_mask, fill_mask=fill_mask, sigmas=(1.0, 2.0, 3.0, 4.0))
+
+    if vessel_channel == "gabor":
+        gabor_u8 = apply_gabor_masked(clahe, roi_mask, fill_mask=fill_mask, n_angles=8)
+        vessel_map = gabor_u8
+    else:
+        gabor_u8 = None
+        vessel_map = frangi_u8
+
+    tensor_3ch = np.stack([flat, clahe, vessel_map], axis=-1)
     latency_ms = (time.perf_counter() - t0) * 1000.0
 
     result: dict[str, object] = {
@@ -215,7 +237,9 @@ def enhance_for_ai(
         "latency_ms": latency_ms,
     }
     if include_gabor:
-        result["gabor"] = apply_gabor_masked(clahe, roi_mask, n_angles=8)
+        result["gabor"] = gabor_u8 if gabor_u8 is not None else apply_gabor_masked(
+            clahe, roi_mask, fill_mask=fill_mask, n_angles=8
+        )
     return result
 
 
@@ -224,6 +248,8 @@ def main() -> None:
     print(f"Enhancing: {img_path}")
 
     clean = load_standard_gray(img_path, size=(256, 256))
+    clean_ff = enhance_for_ai(clean, denoise_method="median_bilateral", include_gabor=False)["flat_field"]
+
     scenarios = [
         ("Clean (256x256)", clean),
         ("Gaussian (s=22)", add_gaussian_noise(clean, sigma=22.0)),
@@ -240,8 +266,8 @@ def main() -> None:
     ]
 
     header = (
-        f"{'Scenario':18s} | {'In SNR':>6s} -> {'Dn SNR':>6s} | "
-        f"{'In PSNR':>7s} -> {'Dn PSNR':>7s} | {'In SSIM':>7s} -> {'Dn SSIM':>7s} | {'ms':>5s} | {'BG':>3s}"
+        f"{'Scenario':18s} | {'In->Dn SNR':>14s} | {'In->Dn PSNR':>14s} | "
+        f"{'In->Dn SSIM':>14s} | {'FF SSIM':>7s} | {'ms':>5s}"
     )
     print(header)
     print("-" * len(header))
@@ -258,16 +284,16 @@ def main() -> None:
         fr = res["frangi"]
         gb = res["gabor"]
         ms = float(res["latency_ms"])
-        bg = "Yes" if res["has_dark_bg"] else "No"
         latencies.append(ms)
 
         in_snr, dn_snr = calculate_snr(clean, degraded), calculate_snr(clean, dn)
         in_psnr, dn_psnr = calculate_psnr(clean, degraded), calculate_psnr(clean, dn)
         in_ssim, dn_ssim = calculate_ssim(clean, degraded), calculate_ssim(clean, dn)
+        ff_ssim = calculate_ssim(clean_ff, ff)
 
         print(
-            f"{label:18s} | {in_snr:6.2f} -> {dn_snr:6.2f} | "
-            f"{in_psnr:7.2f} -> {dn_psnr:7.2f} | {in_ssim:7.3f} -> {dn_ssim:7.3f} | {ms:5.1f} | {bg:>3s}"
+            f"{label:18s} | {in_snr:5.1f} -> {dn_snr:5.1f} | {in_psnr:5.1f} -> {dn_psnr:5.1f} | "
+            f"{in_ssim:5.3f} -> {dn_ssim:5.3f} | {ff_ssim:7.3f} | {ms:5.1f}"
         )
 
         imgs = [degraded, dn, ff, cl, fr, gb]
