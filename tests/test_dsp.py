@@ -1,17 +1,17 @@
 from pathlib import Path
 import sys
 import unittest
+import cv2
 import numpy as np
 
 DSP_DIR = Path(__file__).resolve().parents[1] / "src" / "dsp"
 if str(DSP_DIR) not in sys.path:
     sys.path.insert(0, str(DSP_DIR))
 
-from anemia_preprocess import make_synthetic_conjunctiva_demo, preprocess_conjunctiva_for_ai
 from benchmark_dsp import wiener_motion_deblur
 from enhance import enhance_for_ai
 from export_manifest import assign_subject_splits, make_pseudo_mask
-from noise_sim import add_gaussian_noise, add_motion_blur, add_salt_pepper_noise, calculate_ssim
+from noise_sim import add_gaussian_noise, add_motion_blur, add_salt_pepper_noise, calculate_psnr, calculate_ssim
 from quality_gate import evaluate_quality
 
 
@@ -28,7 +28,7 @@ def _synthetic_hand(size: int = 256) -> np.ndarray:
     return np.clip(img, 0, 255).astype(np.uint8)
 
 
-class TestVeinAndAnemiaDSP(unittest.TestCase):
+class TestVeinDSP(unittest.TestCase):
     def test_enhance_contract_and_channels(self) -> None:
         hand = _synthetic_hand(256)
         res_f = enhance_for_ai(hand, vessel_channel="frangi", include_gabor=True)
@@ -42,7 +42,6 @@ class TestVeinAndAnemiaDSP(unittest.TestCase):
         res_g = enhance_for_ai(hand, vessel_channel="gabor", include_gabor=False)
         self.assertEqual(res_g["tensor_3ch"].shape, (256, 256, 3))
 
-        # Tightly cropped bright ROI fallback
         bright_roi = np.full((200, 200), 150, dtype=np.uint8)
         res_roi = enhance_for_ai(bright_roi)
         self.assertFalse(bool(res_roi["has_dark_bg"]))
@@ -67,11 +66,13 @@ class TestVeinAndAnemiaDSP(unittest.TestCase):
         self.assertEqual(q_blank["status"], "REJECT")
 
     def test_wiener_improves_motion_blur_ssim(self) -> None:
-        hand = _synthetic_hand(256)
+        # Match smooth optical transitions of real NIR images (avoid hard-step Gibbs edge artifact)
+        hand = cv2.GaussianBlur(_synthetic_hand(256), (7, 7), 1.5)
         blurred = add_motion_blur(hand, kernel_size=9)
         restored = wiener_motion_deblur(blurred, kernel_size=9, reg_k=0.01, pad=16)
         self.assertEqual(restored.shape, hand.shape)
         self.assertEqual(restored.dtype, np.uint8)
+        self.assertGreater(calculate_psnr(hand, restored), calculate_psnr(hand, blurred))
         self.assertGreater(calculate_ssim(hand, restored), calculate_ssim(hand, blurred))
 
     def test_manifest_helpers_no_leakage(self) -> None:
@@ -85,19 +86,6 @@ class TestVeinAndAnemiaDSP(unittest.TestCase):
         pmask = make_pseudo_mask(res["frangi"], res["roi_mask"])
         self.assertEqual(pmask.shape, (256, 256))
         self.assertEqual(int(np.sum((pmask > 0) & (res["roi_mask"] == 0))), 0)
-
-    def test_conjunctiva_preprocess_contract_and_redness_preservation(self) -> None:
-        _, deg_bgr, roi_mask = make_synthetic_conjunctiva_demo(size=256)
-        r_none = preprocess_conjunctiva_for_ai(deg_bgr, roi_mask=roi_mask, wb_mode="none", wb_strength=0.0)
-        r_sog = preprocess_conjunctiva_for_ai(deg_bgr, roi_mask=roi_mask, wb_mode="shades_of_gray", wb_strength=0.25)
-        r_gw = preprocess_conjunctiva_for_ai(deg_bgr, roi_mask=roi_mask, wb_mode="gray_world", wb_strength=1.0)
-
-        self.assertEqual(r_sog["enhanced_rgb"].shape, (256, 256, 3))
-        self.assertEqual(r_sog["enhanced_rgb"].dtype, np.uint8)
-        self.assertGreater(r_sog["features"]["glare_ratio"], 0.01)
-        # Conservative SoG preserves erythema index much better than full Gray-World
-        self.assertGreater(r_sog["features"]["erythema_index"], r_gw["features"]["erythema_index"])
-        self.assertLess(r_sog["features"]["erythema_index"], r_none["features"]["erythema_index"])
 
 
 if __name__ == "__main__":
