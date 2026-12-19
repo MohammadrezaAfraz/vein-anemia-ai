@@ -1,0 +1,1 @@
+"""AI package for vein-anemia-ai: U-Net segmentation, baseline, metrics."""

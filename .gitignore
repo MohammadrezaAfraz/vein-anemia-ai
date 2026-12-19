@@ -1,5 +1,6 @@
 .venv/
 venv/
+models/
 data/raw_vein/
 data/processed_vein/
 data/anemia/

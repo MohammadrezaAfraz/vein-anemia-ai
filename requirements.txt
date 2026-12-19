@@ -1,5 +1,20 @@
+# Phase 1: DSP dependencies
 numpy
 opencv-python
 scikit-image
 scipy
 matplotlib
+
+# Phase 2: Backend (API)
+fastapi
+uvicorn
+python-multipart
+pillow
+requests
+
+# Phase 3: AI (Deep Learning)
+torch
+torchvision
+
+# Phase 4: Frontend (Dashboard)
+streamlit
